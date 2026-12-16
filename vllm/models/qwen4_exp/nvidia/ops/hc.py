@@ -221,6 +221,122 @@ def hc_down_silu_sm100(
 
 
 @triton.jit(do_not_specialize=["num_tokens"])
+def _hc_down_silu_splitk_kernel(
+    xn_ptr,
+    w_ptr,
+    part_ptr,
+    num_tokens,
+    stride_xn,
+    stride_w,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+) -> None:
+    # out[m, n] = sum_k xn[m, k] * w[n, k] in fp32. A program owns an N tile of one K
+    # slice and writes it to part[slice, m, n]; the epilogue sums the slices in order.
+    rows = tl.arange(0, BLOCK_M)
+    cols = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    k0 = tl.program_id(1) * (K // SPLIT_K)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+    for kk in range(k0, k0 + K // SPLIT_K, BLOCK_K):
+        k = kk + tl.arange(0, BLOCK_K)
+        a = tl.load(
+            xn_ptr + rows[:, None] * stride_xn + k[None, :],
+            rows[:, None] < num_tokens,
+            other=0,
+        )
+        b = tl.load(
+            w_ptr + cols[:, None] * stride_w + k[None, :],
+            cols[:, None] < N,
+            other=0,
+        )
+        acc = tl.dot(a, tl.trans(b), acc)
+    tl.store(
+        part_ptr
+        + tl.program_id(1) * num_tokens * N
+        + rows[:, None] * N
+        + cols[None, :],
+        acc,
+        (rows[:, None] < num_tokens) & (cols[None, :] < N),
+    )
+
+
+@triton.jit
+def _hc_down_silu_epilogue_kernel(
+    part_ptr,
+    out_ptr,
+    size,
+    N: tl.constexpr,
+    RANK: tl.constexpr,
+    HC: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BLOCK: tl.constexpr,
+) -> None:
+    # SiLU reads the fp32 sum of the slices, as the fused CuTe kernel's does.
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < size
+    acc = tl.zeros((BLOCK,), tl.float32)
+    for s in tl.static_range(SPLIT_K):
+        acc += tl.load(part_ptr + s * size + offs, mask, other=0)
+    col = offs % N
+    x = acc / HC
+    y = tl.where(col < RANK, x * tl.sigmoid(x), acc)
+    tl.store(out_ptr + offs, y.to(out_ptr.dtype.element_ty), mask)
+
+
+# (N tile, K tile, K slices, warps, stages) of the split-K down projection: the fastest
+# of a sweep on an RTX 5090 at M = 48, 7.4 us against the fused CuTe kernel's 13.8. That
+# one is tuned for SM100 and reads its 4.3 MiB at 380 GB/s here.
+HC_DOWN_SPLITK = (32, 128, 16, 4, 3)
+# Up to this many tokens both beat the other paths on SM12x (RTX 5090, M = 48: down 7.4
+# against 13.8 us, up 5.4 against 7.0).
+SM12X_MAX_M = 64
+
+
+def hc_down_silu_splitk_supported(w_down: torch.Tensor, rank: int, hc: int) -> bool:
+    return (
+        w_down.dtype == torch.bfloat16
+        and w_down.ndim == 2
+        and w_down.shape[0] >= rank + hc
+        and w_down.shape[1] % (HC_DOWN_SPLITK[1] * HC_DOWN_SPLITK[2]) == 0
+    )
+
+
+def hc_down_silu_splitk(
+    x: torch.Tensor, weight: torch.Tensor, rank: int, hc: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused HC down projection + SiLU for SM12x at decode sizes (see the kernel)."""
+    num_tokens, k = x.shape
+    n = rank + hc
+    block_n, block_k, split_k, warps, stages = HC_DOWN_SPLITK
+    part = torch.empty((split_k, num_tokens, n), dtype=torch.float32, device=x.device)
+    _hc_down_silu_splitk_kernel[(triton.cdiv(n, block_n), split_k)](
+        x,
+        weight[:n],
+        part,
+        num_tokens,
+        x.stride(0),
+        weight.stride(0),
+        N=n,
+        K=k,
+        BLOCK_M=max(16, triton.next_power_of_2(num_tokens)),
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        SPLIT_K=split_k,
+        num_warps=warps,
+        num_stages=stages,
+    )
+    output = torch.empty((num_tokens, n), dtype=torch.bfloat16, device=x.device)
+    _hc_down_silu_epilogue_kernel[(triton.cdiv(num_tokens * n, 1024),)](
+        part, output, num_tokens * n, N=n, RANK=rank, HC=hc, SPLIT_K=split_k, BLOCK=1024
+    )
+    return output[:, :rank], output[:, rank:]
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
 def _hc_up_gate_mix_triton_kernel(
     lowrank,
     weight,
@@ -353,15 +469,22 @@ def hc_up_gate_mix_triton(
     """
     hidden = xn.shape[1] // 4
     rank = lowrank.shape[1]
-    out = xn.new_empty(xn.shape[0], hidden)
-    block_m, block_n, block_k = 64, 128, 32
-    grid = (triton.cdiv(xn.shape[0], block_m) * (xn.shape[1] // block_n),)
+    num_tokens = xn.shape[0]
+    out = xn.new_empty(num_tokens, hidden)
+    block_m, block_k = 64, 32
+    if num_tokens <= SM12X_MAX_M:
+        # One M block: narrower N tiles put more programs on the card (128 against 64 on
+        # an RTX 5090: 5.4 against 6.5 us at M = 48).
+        block_n, warps, stages = 64, 8, 3
+    else:
+        block_n, warps, stages = 128, 4, 4
+    grid = (triton.cdiv(num_tokens, block_m) * (xn.shape[1] // block_n),)
     _hc_up_gate_mix_triton_kernel[grid](
         lowrank,
         w_up,
         xn,
         out,
-        xn.shape[0],
+        num_tokens,
         *lowrank.stride(),
         *w_up.stride(),
         *xn.stride(),
@@ -370,8 +493,8 @@ def hc_up_gate_mix_triton(
         block_m,
         block_n,
         block_k,
-        num_warps=4,
-        num_stages=4,
+        num_warps=warps,
+        num_stages=stages,
     )
     return out
 
@@ -583,11 +706,14 @@ def hc_combine_norm(
 
 
 __all__ = [
+    "SM12X_MAX_M",
     "grouped_gemma_rmsnorm",
     "hc_combine",
     "hc_combine_norm",
     "hc_down_silu_sm100",
     "hc_down_silu_sm100_supported",
+    "hc_down_silu_splitk",
+    "hc_down_silu_splitk_supported",
     "hc_gate_mix",
     "hc_silu",
 ]
