@@ -33,7 +33,11 @@ from vllm.v1.worker.gpu.sample.logprob import (
 )
 from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
-from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS, SamplingStates
+from vllm.v1.worker.gpu.sample.states import (
+    NO_LOGPROBS,
+    SAMPLER_GRAPH_KEEP,
+    SamplingStates,
+)
 from vllm.v1.worker.gpu.sample.thinking_budget import ThinkingBudgetState
 from vllm.v1.worker.gpu.sample.trace_replay import TraceReplayState
 from vllm.v1.worker.gpu.states import RequestState
@@ -86,6 +90,10 @@ class Sampler:
         # Whether processing may leave -inf in a request's logits (filters,
         # forcing, logits processors) rather than only scale them.
         self.may_mask_logits = np.zeros(max_num_reqs, dtype=bool)
+
+        # mgbc: nothing but temperature, top-k and top-p touches this request's
+        # logits, which is all the sampler's CUDA graph handles (sampler_graph.py).
+        self.plain = np.zeros(max_num_reqs, dtype=bool)
         self.num_speculative_tokens = num_speculative_tokens
         self.return_sampling_mask = return_sampling_mask
         self.use_flashinfer = (
@@ -99,11 +107,19 @@ class Sampler:
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
         may_mask = self.sampling_states.masks_logits(req_idx)
-        may_mask |= self.thinking_budget_state.add_request(req_idx, sampling_params)
+        others = self.thinking_budget_state.add_request(req_idx, sampling_params)
         for processor in self.logits_processors:
-            may_mask |= processor.add_request(req_idx, sampling_params)
+            others |= processor.add_request(req_idx, sampling_params)
+        may_mask |= others
         self.needs_logits_processing[req_idx] = needs_processing or may_mask
         self.may_mask_logits[req_idx] = may_mask
+        self.plain[req_idx] = (
+            sampling_params.temperature > 0.0
+            and sampling_params.min_p == 0.0
+            and sampling_params.seed is None
+            and 0 < self.sampling_states.top_k.np[req_idx] <= SAMPLER_GRAPH_KEEP
+            and not others
+        )
 
         self.logprob_token_ids_state.add_request(req_idx, sampling_params)
         if self.trace_replay_state is not None:

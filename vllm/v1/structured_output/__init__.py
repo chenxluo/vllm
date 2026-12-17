@@ -37,6 +37,27 @@ else:
 
 logger = init_logger(__name__)
 
+# mgbc: the one grammar bitmask, in pinned memory so that the sampler's CUDA graph
+# (vllm/v1/worker/gpu/sample/sampler_graph.py) copies it to the GPU from inside the
+# graph. It stays None in a worker that receives the bitmask serialized: no graph
+# there.
+
+GRAMMAR_BITMASK = None
+
+
+def pinned_grammar_bitmask(vllm_config: VllmConfig) -> torch.Tensor:
+    """The one grammar bitmask (int32 words, a row a sampled position), in pinned
+    memory for the sampler's CUDA graph; allocated on the first call, in the
+    scheduler or, before it exists, in the worker capturing that graph."""
+    global GRAMMAR_BITMASK
+    if GRAMMAR_BITMASK is None:
+        GRAMMAR_BITMASK = allocate_token_bitmask(
+            vllm_config.scheduler_config.max_num_seqs
+            * (1 + vllm_config.num_speculative_tokens),
+            vllm_config.model_config.get_vocab_size(),
+        ).pin_memory()
+    return GRAMMAR_BITMASK
+
 
 class ConstraintBounds(NamedTuple):
     """Where tokens start being fed to the grammar and being masked."""
@@ -71,7 +92,7 @@ class StructuredOutputManager:
             != "external_launcher"
         )
 
-        self._grammar_bitmask: torch.Tensor | None = None
+        self._grammar_bitmask: torch.Tensor | None = pinned_grammar_bitmask(vllm_config)
         self._full_mask = torch.tensor(-1, dtype=torch.int32)
 
         max_batch_size = self.vllm_config.scheduler_config.max_num_seqs

@@ -10,6 +10,9 @@ from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
 from vllm.v1.worker.gpu.sample.min_p import apply_min_p
 
 NO_LOGPROBS = -1
+# The sampler's CUDA graph selects this many candidates a row; a larger top-k goes the
+# eager way.
+SAMPLER_GRAPH_KEEP = 64
 _NP_INT64_MIN = np.iinfo(np.int64).min
 _NP_INT64_MAX = np.iinfo(np.int64).max
 
