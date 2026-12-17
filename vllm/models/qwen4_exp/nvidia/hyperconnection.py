@@ -252,11 +252,13 @@ class GatedResidual(nn.Module):
             if self._use_hc_up_gate_mix_triton and num_tokens >= 512:
                 return hc_up_gate_mix_triton(lowrank, xn, w_up)
 
+        # SM12x at every size. Above 64 tokens this ran a cuBLAS GEMM plus the gate mix;
+        # the fused kernel is faster there too (hc_bench.py, RTX 5090): 7.1 against 8.8
+        # us at M = 128, 23.3 against 40.8 at 909, 45 against 82.5 at 2116; same output.
         if (
             not lora
             and current_platform.is_device_capability_family(120)
             and self._use_hc_up_gate_mix_triton
-            and num_tokens <= SM12X_MAX_M
         ):
             return hc_up_gate_mix_triton(lowrank, xn, w_up)
 

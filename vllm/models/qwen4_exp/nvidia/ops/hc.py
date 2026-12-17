@@ -683,6 +683,13 @@ def hc_combine_norm(
     out = residual.new_empty(residual.shape)
     y = residual.new_empty(residual.shape)
     BLOCK_SIZE = 512
+    # Eight warps above the decode sizes on SM12x: 14.9 against 17.1 us at M = 909 on an
+    # RTX 5090 for the same result (hc_bench.py); at M <= 64 it makes no difference.
+    num_warps = (
+        8
+        if N > SM12X_MAX_M and current_platform.is_device_capability_family(120)
+        else 4
+    )
     _hc_combine_norm_kernel[(N * hc_count,)](
         block_output,
         residual,
@@ -701,6 +708,7 @@ def hc_combine_norm(
         EPS=eps,
         BLOCK_SIZE=BLOCK_SIZE,
         launch_pdl=current_platform.is_arch_support_pdl(),
+        num_warps=num_warps,
     )
     return out, y
 
